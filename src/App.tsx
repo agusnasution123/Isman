@@ -432,9 +432,15 @@ export default function App() {
   // Synchronously migrate any accounts missing lowercase field in background for Admin
   useEffect(() => {
     if (user?.role === 'Administrator' && accounts.length > 0) {
+      const migrationSessionKey = `isman_accounts_lowercase_migrated_${user.uid}`;
+      if (sessionStorage.getItem(migrationSessionKey)) return;
+
       const migrateAccounts = async () => {
-        const missing = accounts.filter(acc => !acc.username_lowercase);
-        if (missing.length === 0) return;
+        const missing = accounts.filter(acc => (acc.username || '').trim() !== '' && !acc.username_lowercase);
+        if (missing.length === 0) {
+          sessionStorage.setItem(migrationSessionKey, 'true');
+          return;
+        }
         
         console.log(`Running background migration for ${missing.length} accounts missing username_lowercase...`);
         try {
@@ -445,13 +451,14 @@ export default function App() {
           });
           await batch.commit();
           console.log(`Successfully migrated ${missing.length} accounts with lowercase username.`);
+          sessionStorage.setItem(migrationSessionKey, 'true');
         } catch (e) {
           console.error("Failed to background migrate accounts:", e);
         }
       };
       migrateAccounts();
     }
-  }, [accounts, user?.role]);
+  }, [accounts, user?.role, user?.uid]);
 
   // Migration logic for legacy data
   useEffect(() => {
@@ -3412,15 +3419,37 @@ function ScoreTable({
 }
 
 function RiskAnalysisView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [participantCount, setParticipantCount] = useState(5);
-
   const contextId = `risk_context_${user.uid}_${riskType}`;
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+  const contextCacheKey = `cached_context_${user.uid}_${riskType}`;
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      return cached ? JSON.parse(cached) : [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [participantCount, setParticipantCount] = useState<number>(() => {
+    try {
+      const cached = localStorage.getItem(contextCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed.participantCount !== undefined) return parsed.participantCount;
+      }
+    } catch (e) {}
+    return 5;
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
 
   // Fetch Risk Analysis and Context Data
   const fetchAnalysisData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       // First fetch context for participant count
       const docRef = doc(db, 'risk_context', contextId);
@@ -3430,6 +3459,7 @@ function RiskAnalysisView({ user, isReadOnly, riskType }: { user: any, isReadOnl
         if (cData.participantCount !== undefined) {
           setParticipantCount(cData.participantCount);
         }
+        localStorage.setItem(contextCacheKey, JSON.stringify(cData));
       }
 
       // Next fetch risk identification
@@ -3448,12 +3478,13 @@ function RiskAnalysisView({ user, isReadOnly, riskType }: { user: any, isReadOnl
         return dateA - dateB;
       });
       setRows(data);
+      localStorage.setItem(rowsCacheKey, JSON.stringify(data));
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'risk_identification');
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType, contextId]);
+  }, [user.uid, riskType, contextId, rowsCacheKey, contextCacheKey, rows.length]);
 
   useEffect(() => {
     fetchAnalysisData();
@@ -3811,14 +3842,57 @@ const getRiskLevel = (d: number, k: number) => {
 
 
 function RiskResidualView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [participantCount, setParticipantCount] = useState(5);
   const contextId = `risk_context_${user.uid}_${riskType}`;
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+  const contextCacheKey = `cached_context_${user.uid}_${riskType}`;
+
+  const [participantCount, setParticipantCount] = useState<number>(() => {
+    try {
+      const cached = localStorage.getItem(contextCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed.participantCount !== undefined) return parsed.participantCount;
+      }
+    } catch (e) {}
+    return 5;
+  });
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      if (cached) {
+        const parsed: any[] = JSON.parse(cached);
+        const newestParticipantCount = 5;
+        return parsed.map(d => {
+          const activeD = (d.dampakScores || []).slice(0, newestParticipantCount).filter((v: any) => v > 0);
+          const activeK = (d.kemungkinanScores || []).slice(0, newestParticipantCount).filter((v: any) => v > 0);
+          const avgD = activeD.length > 0 ? (activeD.reduce((a: any, b: any) => a + b, 0) / activeD.length) : 0;
+          const avgK = activeK.length > 0 ? (activeK.reduce((a: any, b: any) => a + b, 0) / activeK.length) : 0;
+          const initScore = parseFloat(avgD.toFixed(2)) * parseFloat(avgK.toFixed(2));
+          const initRisk = getRiskLevel(avgD, avgK);
+          return {
+            ...d,
+            avgD,
+            avgK,
+            initScore,
+            initRiskLabel: initRisk.label,
+            initRiskLevel: initRisk.level
+          };
+        });
+      }
+      return [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
 
   // Fetch Context and Risk Identification non-realtime
   const fetchResidualData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       // First fetch context for participant count
       const docRef = doc(db, 'risk_context', contextId);
@@ -3830,6 +3904,7 @@ function RiskResidualView({ user, isReadOnly, riskType }: { user: any, isReadOnl
           setParticipantCount(cData.participantCount);
           newestParticipantCount = cData.participantCount;
         }
+        localStorage.setItem(contextCacheKey, JSON.stringify(cData));
       }
 
       // Next fetch risk identification
@@ -3867,12 +3942,13 @@ function RiskResidualView({ user, isReadOnly, riskType }: { user: any, isReadOnl
       });
 
       setRows(data);
+      localStorage.setItem(rowsCacheKey, JSON.stringify(data));
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'risk_identification');
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType, contextId]);
+  }, [user.uid, riskType, contextId, rowsCacheKey, rows.length]);
 
   useEffect(() => {
     fetchResidualData();
@@ -4148,12 +4224,46 @@ function RiskResidualView({ user, isReadOnly, riskType }: { user: any, isReadOnl
 }
 
 function RiskTreatmentView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      if (cached) {
+        const parsed: any[] = JSON.parse(cached);
+        const mapped = parsed.map(d => {
+          const resD = parseFloat(d.residualDampak || 0);
+          const resK = parseFloat(d.residualKemungkinan || 0);
+          const resScore = resD * resK;
+          const resRisk = getRiskLevel(resD, resK);
+
+          return { 
+            ...d, 
+            resScore,
+            resRiskLabel: resRisk.label,
+            resRiskLevel: resRisk.level
+          };
+        });
+        const filtered = mapped.filter(r => r.resScore > 0 && r.resRiskLevel >= 3);
+        filtered.sort((a, b) => {
+          if (b.resRiskLevel !== a.resRiskLevel) return b.resRiskLevel - a.resRiskLevel;
+          return b.resScore - a.resScore;
+        });
+        return filtered;
+      }
+      return [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
 
   // Fetch Risk Treatment Data non-realtime
   const fetchTreatmentData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       const baseQuery = collection(db, 'risk_identification');
       const q = query(baseQuery, 
@@ -4195,7 +4305,7 @@ function RiskTreatmentView({ user, isReadOnly, riskType }: { user: any, isReadOn
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType]);
+  }, [user.uid, riskType, rows.length]);
 
   useEffect(() => {
     fetchTreatmentData();
@@ -4600,23 +4710,46 @@ function SuggestionInput({ value, onChange, suggestions, disabled, placeholder, 
 }
 
 function RiskIdentificationView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [contextData, setContextData] = useState<any>(null);
+  const contextId = `risk_context_${user.uid}_${riskType}`;
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+  const contextCacheKey = `cached_context_${user.uid}_${riskType}`;
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      return cached ? JSON.parse(cached) : [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [contextData, setContextData] = useState<any>(() => {
+    try {
+      const cached = localStorage.getItem(contextCacheKey);
+      return cached ? JSON.parse(cached) : null;
+    } catch (e) {
+      return null;
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
+
   const [isSyncing, setIsSyncing] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<{id: string, type: 'row' | 'sub', rowId?: string, subRows?: any[], subIdx?: number} | null>(null);
 
-  const contextId = `risk_context_${user.uid}_${riskType}`;
-
   // Fetch Risk Identification and Context non-realtime
   const fetchRiskData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       // First fetch context
       const docRef = doc(db, 'risk_context', contextId);
       const cSnap = await getDoc(docRef);
       if (cSnap.exists()) {
-        setContextData(cSnap.data());
+        const cData = cSnap.data();
+        setContextData(cData);
+        localStorage.setItem(contextCacheKey, JSON.stringify(cData));
       }
 
       // Next fetch risk identification
@@ -4638,12 +4771,13 @@ function RiskIdentificationView({ user, isReadOnly, riskType }: { user: any, isR
         return dateA - dateB;
       });
       setRows(data);
+      localStorage.setItem(rowsCacheKey, JSON.stringify(data));
     } catch (error) {
       handleFirestoreError(error, OperationType.LIST, 'risk_identification');
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType, contextId]);
+  }, [user.uid, riskType, contextId, rowsCacheKey, contextCacheKey, rows.length]);
 
   useEffect(() => {
     fetchRiskData();
@@ -5585,66 +5719,93 @@ function RiskIdentificationView({ user, isReadOnly, riskType }: { user: any, isR
 
 function ContextSettingView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
   const storageKey = `risk_context_${user.uid}_${riskType}`;
-  const [formData, setFormData] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
+  const cacheKey = `cached_context_${user.uid}_${riskType}`;
+
+  const [formData, setFormData] = useState<any>(() => {
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      return cached ? JSON.parse(cached) : null;
+    } catch (e) {
+      return null;
+    }
+  });
+
+  const [loading, setLoading] = useState(!formData);
 
   const fetchContextData = useCallback(async () => {
-    setLoading(true);
+    if (!formData) setLoading(true);
+    const initial = {
+      namaPemda: 'Pemerintah Kabupaten Mimika',
+      tahunPenilaian: '2026',
+      periodeRenstra: 'Periode Renstra Tahun 2025-2029',
+      urusanPemerintahan: 'Pengawasan Pembangunan Daerah',
+      opdDinilai: 'Inspektorat Kabupaten Mimika',
+      sumberData: 'Renstra Inspektorat Kabupaten Mimika Tahun 2025-2029',
+      tujuanStrategis: 'Mewujudkan Penguatan APIP dalam melaksanakan Tugas Pokok dan Fungsi demi tercapainya Tata Kelola Pemerintahan yang baik, bersih dan transparan yang menerapkan Sistem Administrasi Publik berbasis Digitalisasi Teknologi',
+      informasiLain: '-',
+      ttdTempat: 'Paniai',
+      ttdBulan: 'April 2026',
+      ttdJabatan: 'Kepala Dinas XXX',
+      ttdNama: '(Nama)',
+      ttdPangkat: '(Pangkat)',
+      ttdNip: '(NIP)',
+      sasaran: [
+        'Peningkatan transparansi dan akuntabilitas dalam pengelolaan keuangan daerah guna mencegah korupsi dan penyalahgunaan anggaran',
+        'Penerapan sistem pengawasan berbasis teknologi seperti e-audit and e-monitoring terhadap anggaran dan proyek pemerintah.',
+        'Mendorong peran aktif masyarakat dalam pengawasan pemerintahan, melalui sistem pelaporan yang mudah diakses.'
+      ],
+      ikuSasaran: [
+        { name: 'Indeks Pelayanan Publik', target: '1,11' },
+        { name: 'Indeks Integritas Nasional', target: '64' }
+      ],
+      program: [
+        'Program penunjang urusan pemerintahan daerah',
+        'Program penyelenggaraan pengawasan',
+        'Program perumusan kebijakan, pendampingan dan asistensi'
+      ],
+      ikuProgram: [
+        { name: '', target: '' },
+        { name: '', target: '' },
+        { name: '', target: '' }
+      ],
+      assessmentRows: [{ tujuan: '', sasaran: '', program: '', iku: '' }],
+      footerVenue: 'Kabupaten Paniai',
+      footerDate: 'April 2026',
+      createdByUid: user.uid
+    };
+
     try {
       const docRef = doc(db, 'risk_context', storageKey);
       const snapshot = await getDoc(docRef);
       if (snapshot.exists()) {
-        setFormData(snapshot.data());
+        const data = snapshot.data();
+        setFormData(data);
+        localStorage.setItem(cacheKey, JSON.stringify(data));
       } else {
         // Initial data if none exists
-        const initial = {
-          namaPemda: 'Pemerintah Kabupaten Mimika',
-          tahunPenilaian: '2026',
-          periodeRenstra: 'Periode Renstra Tahun 2025-2029',
-          urusanPemerintahan: 'Pengawasan Pembangunan Daerah',
-          opdDinilai: 'Inspektorat Kabupaten Mimika',
-          sumberData: 'Renstra Inspektorat Kabupaten Mimika Tahun 2025-2029',
-          tujuanStrategis: 'Mewujudkan Penguatan APIP dalam melaksanakan Tugas Pokok dan Fungsi demi tercapainya Tata Kelola Pemerintahan yang baik, bersih dan transparan yang menerapkan Sistem Administrasi Publik berbasis Digitalisasi Teknologi',
-          informasiLain: '-',
-          ttdTempat: 'Paniai',
-          ttdBulan: 'April 2026',
-          ttdJabatan: 'Kepala Dinas XXX',
-          ttdNama: '(Nama)',
-          ttdPangkat: '(Pangkat)',
-          ttdNip: '(NIP)',
-          sasaran: [
-            'Peningkatan transparansi dan akuntabilitas dalam pengelolaan keuangan daerah guna mencegah korupsi dan penyalahgunaan anggaran',
-            'Penerapan sistem pengawasan berbasis teknologi seperti e-audit and e-monitoring terhadap anggaran dan proyek pemerintah.',
-            'Mendorong peran aktif masyarakat dalam pengawasan pemerintahan, melalui sistem pelaporan yang mudah diakses.'
-          ],
-          ikuSasaran: [
-            { name: 'Indeks Pelayanan Publik', target: '1,11' },
-            { name: 'Indeks Integritas Nasional', target: '64' }
-          ],
-          program: [
-            'Program penunjang urusan pemerintahan daerah',
-            'Program penyelenggaraan pengawasan',
-            'Program perumusan kebijakan, pendampingan dan asistensi'
-          ],
-          ikuProgram: [
-            { name: '', target: '' },
-            { name: '', target: '' },
-            { name: '', target: '' }
-          ],
-          assessmentRows: [{ tujuan: '', sasaran: '', program: '', iku: '' }],
-          footerVenue: 'Kabupaten Paniai',
-          footerDate: 'April 2026',
-          createdByUid: user.uid
-        };
-        await setDoc(docRef, initial);
+        if (!isReadOnly) {
+          try {
+            await setDoc(docRef, initial);
+          } catch (writeErr) {
+            console.error("Failed to write initial context:", writeErr);
+          }
+        }
         setFormData(initial);
+        localStorage.setItem(cacheKey, JSON.stringify(initial));
       }
     } catch (error) {
-      handleFirestoreError(error, OperationType.GET, `risk_context/${storageKey}`);
+      console.warn("Error fetching context, using initial state:", error);
+      setFormData(initial);
+      localStorage.setItem(cacheKey, JSON.stringify(initial));
+      try {
+        handleFirestoreError(error, OperationType.GET, `risk_context/${storageKey}`);
+      } catch (e) {
+        console.error("Firestore error handled during fetching context:", e);
+      }
     } finally {
       setLoading(false);
     }
-  }, [storageKey, user.uid]);
+  }, [storageKey, user.uid, cacheKey, isReadOnly, formData]);
 
   useEffect(() => {
     fetchContextData();
@@ -5718,10 +5879,17 @@ function ContextSettingView({ user, isReadOnly, riskType }: { user: any, isReadO
 
   const updateData = async (updates: any) => {
     try {
-      // Optimistic update
-      setFormData((prev: any) => prev ? { ...prev, ...updates } : prev);
+      // Optimistic update which immediately persists to local storage cache
+      setFormData((prev: any) => {
+        const next = prev ? { ...prev, ...updates } : prev;
+        if (next) {
+          try {
+            localStorage.setItem(cacheKey, JSON.stringify(next));
+          } catch (e) {}
+        }
+        return next;
+      });
       await setDoc(doc(db, 'risk_context', storageKey), updates, { merge: true });
-      fetchContextData();
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, `risk_context/${storageKey}`);
     }
@@ -6350,12 +6518,46 @@ function ContextSettingView({ user, isReadOnly, riskType }: { user: any, isReadO
 }
 
 function MonitoringCommunicationView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      if (cached) {
+        const parsed: any[] = JSON.parse(cached);
+        const mapped = parsed.map(d => {
+          const resD = parseFloat(d.residualDampak || 0);
+          const resK = parseFloat(d.residualKemungkinan || 0);
+          const resScore = resD * resK;
+          const resRisk = getRiskLevel(resD, resK);
+
+          return { 
+            ...d, 
+            resScore,
+            resRiskLabel: resRisk.label,
+            resRiskLevel: resRisk.level
+          };
+        });
+        const filtered = mapped.filter(r => r.resScore > 0 && r.resRiskLevel >= 3);
+        filtered.sort((a, b) => {
+          if (b.resRiskLevel !== a.resRiskLevel) return b.resRiskLevel - a.resRiskLevel;
+          return b.resScore - a.resScore;
+        });
+        return filtered;
+      }
+      return [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
 
   // Fetch Risk Identification Data non-realtime (same logic as Menu 5)
   const fetchCommData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       const baseQuery = collection(db, 'risk_identification');
       const q = query(baseQuery, 
@@ -6397,7 +6599,7 @@ function MonitoringCommunicationView({ user, isReadOnly, riskType }: { user: any
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType]);
+  }, [user.uid, riskType, rows.length]);
 
   useEffect(() => {
     fetchCommData();
@@ -6612,12 +6814,46 @@ function MonitoringCommunicationView({ user, isReadOnly, riskType }: { user: any
 }
 
 function MonitoringPlanPIView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      if (cached) {
+        const parsed: any[] = JSON.parse(cached);
+        const mapped = parsed.map(d => {
+          const resD = parseFloat(d.residualDampak || 0);
+          const resK = parseFloat(d.residualKemungkinan || 0);
+          const resScore = resD * resK;
+          const resRisk = getRiskLevel(resD, resK);
+
+          return { 
+            ...d, 
+            resScore,
+            resRiskLabel: resRisk.label,
+            resRiskLevel: resRisk.level
+          };
+        });
+        const filtered = mapped.filter(r => r.resScore > 0 && r.resRiskLevel >= 3);
+        filtered.sort((a, b) => {
+          if (b.resRiskLevel !== a.resRiskLevel) return b.resRiskLevel - a.resRiskLevel;
+          return b.resScore - a.resScore;
+        });
+        return filtered;
+      }
+      return [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
 
   // Fetch plan monitoring data non-realtime
   const fetchPlanData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       const baseQuery = collection(db, 'risk_identification');
       const q = query(baseQuery, 
@@ -6658,7 +6894,7 @@ function MonitoringPlanPIView({ user, isReadOnly, riskType }: { user: any, isRea
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType]);
+  }, [user.uid, riskType, rows.length]);
 
   useEffect(() => {
     fetchPlanData();
@@ -6861,12 +7097,45 @@ function MonitoringPlanPIView({ user, isReadOnly, riskType }: { user: any, isRea
 }
 
 function RiskOccurrenceMonitoringView({ user, isReadOnly, riskType }: { user: any, isReadOnly?: boolean, riskType: 'strategis' | 'operasional' }) {
-  const [rows, setRows] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const rowsCacheKey = `cached_risk_id_rows_${user.uid}_${riskType}`;
+
+  const [rows, setRows] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(rowsCacheKey);
+      if (cached) {
+        const parsed: any[] = JSON.parse(cached);
+        const mapped = parsed.map(d => {
+          const resD = parseFloat(d.residualDampak || 0);
+          const resK = parseFloat(d.residualKemungkinan || 0);
+          const resScore = resD * resK;
+          const resRisk = getRiskLevel(resD, resK);
+
+          return { 
+            ...d, 
+            resScore,
+            resRiskLabel: resRisk.label,
+            resRiskLevel: resRisk.level
+          };
+        });
+        mapped.sort((a, b) => {
+          if (b.resRiskLevel !== a.resRiskLevel) return b.resRiskLevel - a.resRiskLevel;
+          return (b.resScore || 0) - (a.resScore || 0);
+        });
+        return mapped;
+      }
+      return [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    return rows.length === 0;
+  });
 
   // Fetch Occurrence Monitoring data non-realtime
   const fetchOccurrenceData = useCallback(async () => {
-    setLoading(true);
+    if (rows.length === 0) setLoading(true);
     try {
       const baseQuery = collection(db, 'risk_identification');
       const q = query(baseQuery, 
@@ -6903,7 +7172,7 @@ function RiskOccurrenceMonitoringView({ user, isReadOnly, riskType }: { user: an
     } finally {
       setLoading(false);
     }
-  }, [user.uid, riskType]);
+  }, [user.uid, riskType, rows.length]);
 
   useEffect(() => {
     fetchOccurrenceData();
@@ -7397,26 +7666,63 @@ function UserUploadView({
 }
 
 function FinalDocumentView({ user, isAdmin, isOperator, riskType }: { user: any, isAdmin: boolean, isOperator: boolean, riskType: 'strategis' | 'operasional' }) {
+  const isSuper = isAdmin || isOperator;
+
   const [docLink, setDocLink] = useState('');
-  const [masterLink, setMasterLink] = useState('');
-  const [opdLinks, setOpdLinks] = useState<Record<string, { driveLink: string; uploadLink: string }>>({});
-  const [allUsers, setAllUsers] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [masterLink, setMasterLink] = useState(() => {
+    return localStorage.getItem('cached_master_link') || '';
+  });
+  const [opdLinks, setOpdLinks] = useState<Record<string, { driveLink: string; uploadLink: string }>>(() => {
+    try {
+      const cached = localStorage.getItem('cached_opd_links');
+      return cached ? JSON.parse(cached) : {};
+    } catch (e) {
+      return {};
+    }
+  });
+  const [allUsers, setAllUsers] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem('cached_all_users');
+      return cached ? JSON.parse(cached) : [];
+    } catch (e) {
+      return [];
+    }
+  });
+
+  const [loading, setLoading] = useState(() => {
+    if (isSuper) {
+      return allUsers.length === 0;
+    } else {
+      return false;
+    }
+  });
+
   const [saving, setSaving] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingOpdId, setEditingOpdId] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
-  const [finalDocs, setFinalDocs] = useState<any[]>([]);
+
+  const [finalDocs, setFinalDocs] = useState<any[]>(() => {
+    try {
+      const cached = localStorage.getItem(`cached_final_docs_${user.uid}`);
+      return cached ? JSON.parse(cached) : [];
+    } catch (e) {
+      return [];
+    }
+  });
+
   const [activeTab, setActiveTab] = useState<'verification' | 'config' | 'upload'>('verification');
-  const isSuper = isAdmin || isOperator;
 
   const fetchFinalDocuments = useCallback(async () => {
-    setLoading(true);
+    const hasData = isSuper ? allUsers.length > 0 : finalDocs.length > 0;
+    if (!hasData) setLoading(true);
     try {
       // 1. Fetch Master Storage Link (Global Fallback)
       const configSnap = await getDoc(doc(db, 'system_config', 'final_doc_storage'));
       if (configSnap.exists()) {
-        setMasterLink(configSnap.data().link || '');
+        const lnk = configSnap.data().link || '';
+        setMasterLink(lnk);
+        localStorage.setItem('cached_master_link', lnk);
       }
 
       // 2. Fetch Per-OPD Storage Links
@@ -7430,21 +7736,29 @@ function FinalDocumentView({ user, isAdmin, isOperator, riskType }: { user: any,
         };
       });
       setOpdLinks(mapping);
+      localStorage.setItem('cached_opd_links', JSON.stringify(mapping));
 
       // 3. Fetch accounts & documents
       if (isSuper) {
         // Fetch all users (OPDs) to facilitate link mapping
         const usersSnap = await getDocs(collection(db, 'accounts'));
-        setAllUsers(usersSnap.docs.map(d => ({ ...d.data(), uid: d.id })));
+        const usersList = usersSnap.docs.map(d => ({ ...d.data(), uid: d.id }));
+        setAllUsers(usersList);
+        localStorage.setItem('cached_all_users', JSON.stringify(usersList));
 
         const docsSnap = await getDocs(collection(db, 'final_documents'));
-        setFinalDocs(docsSnap.docs.map(d => ({ ...d.data(), id: d.id })));
+        const fdocs = docsSnap.docs.map(d => ({ ...d.data(), id: d.id }));
+        setFinalDocs(fdocs);
+        localStorage.setItem(`cached_final_docs_${user.uid}`, JSON.stringify(fdocs));
       } else {
         const docSnap = await getDoc(doc(db, 'final_documents', user.uid));
         if (docSnap.exists()) {
-          setFinalDocs([{ ...docSnap.data(), id: docSnap.id }]);
+          const udocs = [{ ...docSnap.data(), id: docSnap.id }];
+          setFinalDocs(udocs);
+          localStorage.setItem(`cached_final_docs_${user.uid}`, JSON.stringify(udocs));
         } else {
           setFinalDocs([]);
+          localStorage.removeItem(`cached_final_docs_${user.uid}`);
         }
       }
     } catch (err) {
@@ -7452,7 +7766,7 @@ function FinalDocumentView({ user, isAdmin, isOperator, riskType }: { user: any,
     } finally {
       setLoading(false);
     }
-  }, [user.uid, isSuper]);
+  }, [user.uid, isSuper, allUsers.length, finalDocs.length]);
 
   useEffect(() => {
     fetchFinalDocuments();
