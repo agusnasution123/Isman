@@ -349,6 +349,8 @@ export default function App() {
           }
         } catch (error) {
           console.error("Auth sync error:", error);
+        } finally {
+          setLoading(false);
         }
       } else {
         // Not signed in with Google, check manual session
@@ -356,35 +358,54 @@ export default function App() {
         if (savedUser) {
           try {
             const parsed = JSON.parse(savedUser);
-            // Re-verify the account exists in Firestore
-            const q = query(collection(db, 'accounts'), where('username_lowercase', '==', parsed.username.toLowerCase()));
-            const querySnapshot = await getDocs(q);
-            if (!querySnapshot.empty) {
-              const accData = querySnapshot.docs[0];
-              setUser({ username: accData.data().username, role: accData.data().role, uid: accData.id });
-            } else {
-              // Fallback for case-insensitivity during session restore
-              const allSnap = await getDocs(collection(db, 'accounts'));
-              const docMatch = allSnap.docs.find(d => (d.data().username || '').toLowerCase() === parsed.username.toLowerCase());
-              if (docMatch) {
-                setUser({ username: docMatch.data().username, role: docMatch.data().role, uid: docMatch.id });
-                // Silently update legacy active account to save username_lowercase
-                try {
-                  await setDoc(doc(db, 'accounts', docMatch.id), { username_lowercase: parsed.username.toLowerCase() }, { merge: true });
-                } catch(e) {}
-              } else {
-                setUser(null);
-                localStorage.removeItem('isman_user');
+            // Optimistic sync local load: display the UI instantly!
+            const initialUser = { username: parsed.username, role: parsed.role, uid: parsed.uid };
+            setUser(initialUser);
+            setLoading(false);
+
+            // Fetch and verify validity in the background so it never blocks UI from opening
+            (async () => {
+              try {
+                const q = query(collection(db, 'accounts'), where('username_lowercase', '==', parsed.username.toLowerCase()));
+                const querySnapshot = await getDocs(q);
+                if (!querySnapshot.empty) {
+                  const accData = querySnapshot.docs[0];
+                  const updatedUser = { username: accData.data().username, role: accData.data().role, uid: accData.id };
+                  setUser(updatedUser);
+                  localStorage.setItem('isman_user', JSON.stringify(updatedUser));
+                } else {
+                  // Fallback for case-insensitivity during session restore
+                  const allSnap = await getDocs(collection(db, 'accounts'));
+                  const docMatch = allSnap.docs.find(d => (d.data().username || '').toLowerCase() === parsed.username.toLowerCase());
+                  if (docMatch) {
+                    const updatedUser = { username: docMatch.data().username, role: docMatch.data().role, uid: docMatch.id };
+                    setUser(updatedUser);
+                    localStorage.setItem('isman_user', JSON.stringify(updatedUser));
+                    // Silently update legacy active account to save username_lowercase
+                    try {
+                      await setDoc(doc(db, 'accounts', docMatch.id), { username_lowercase: parsed.username.toLowerCase() }, { merge: true });
+                    } catch(e) {}
+                  } else {
+                    // Account does not exist in the database, clear session gracefully
+                    setUser(null);
+                    localStorage.removeItem('isman_user');
+                  }
+                }
+              } catch (bgError) {
+                console.warn("Background auth session verification deferred (offline or key mismatch):", bgError);
+                // Graceful fallback: Let them keep using the app with cached credentials if offline/cannot fetch
               }
-            }
+            })();
           } catch (e) {
             setUser(null);
+            localStorage.removeItem('isman_user');
+            setLoading(false);
           }
         } else {
           setUser(null);
+          setLoading(false);
         }
       }
-      setLoading(false);
     });
     return () => unsubscribe();
   }, []);
