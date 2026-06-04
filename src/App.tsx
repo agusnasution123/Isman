@@ -212,7 +212,7 @@ const MENU_ITEMS_BASE: MenuItem[] = [
 import { initializeApp } from 'firebase/app';
 import { getAuth, onAuthStateChanged, signOut, signInAnonymously } from 'firebase/auth';
 import { getFirestore, collection, query, where, doc, getDoc, setDoc, getDocs, deleteDoc, updateDoc, getDocFromServer, writeBatch, onSnapshot } from 'firebase/firestore';
-import { db, auth } from './lib/firebase';
+import { db, auth, loginWithGoogle } from './lib/firebase';
 
 export default function App() {
   const [user, setUser] = useState<{username: string; role: string; uid: string} | null>(() => {
@@ -313,14 +313,27 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser && !firebaseUser.isAnonymous) {
         try {
+          const allowedEmails = ['agusmifta00@gmail.com', 'agusateng090800@gmail.com'];
+          const userEmail = (firebaseUser.email || '').toLowerCase();
+
+          if (!allowedEmails.includes(userEmail)) {
+            // Unallowed google account - block access immediately!
+            await signOut(auth);
+            alert("Akses Ditolak: Hanya akun Google terdaftar (agusmifta00@gmail.com) yang diizinkan masuk!");
+            setUser(null);
+            setLoading(false);
+            return;
+          }
+
           // Fetch user role from Firestore
           const userDoc = await getDoc(doc(db, 'accounts', firebaseUser.uid));
+          const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+
           if (userDoc.exists()) {
             const data = userDoc.data();
-            const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || data.username || 'User';
-
-            // Auto-upgrade developer email to Admin if they are currently just User
-            if (firebaseUser.email === 'agusateng090800@gmail.com' && data.role !== 'Administrator') {
+            
+            // Auto-upgrade to Administrator since they are our designated/trusted admin emails
+            if (data.role !== 'Administrator') {
               await setDoc(doc(db, 'accounts', firebaseUser.uid), { 
                 role: 'Administrator', 
                 username_lowercase: displayName.toLowerCase() 
@@ -336,11 +349,11 @@ export default function App() {
               setUser({ username: displayName, role: data.role, uid: firebaseUser.uid });
             }
           } else {
-            // New User (Google)
+            // New User (trusted Google accounts)
             const newUser = { 
-              username: firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User',
-              username_lowercase: (firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User').toLowerCase(),
-              role: firebaseUser.email === 'agusateng090800@gmail.com' ? 'Administrator' : 'User',
+              username: displayName,
+              username_lowercase: displayName.toLowerCase(),
+              role: 'Administrator',
               createdAt: new Date().toISOString(),
               uid: firebaseUser.uid
             };
@@ -2843,6 +2856,19 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
     }
   };
 
+  const handleGoogleLogin = async () => {
+    setError('');
+    setIsLoggingIn(true);
+    try {
+      await loginWithGoogle();
+    } catch (err: any) {
+      console.error("Google sign in failed:", err);
+      setError('Gagal masuk dengan Google: ' + (err.message || 'Koneksi bermasalah'));
+    } finally {
+      setIsLoggingIn(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-6 bg-[radial-gradient(circle_at_top_right,_var(--tw-gradient-stops))] from-blue-900/20 via-slate-900 to-slate-900">
       <motion.div 
@@ -2856,57 +2882,81 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
           <p className="text-slate-400 text-[10px] mt-2 font-bold uppercase tracking-widest">Pemerintah Kabupaten Mimika</p>
         </div>
         
-        <form onSubmit={handleManualLogin} className="p-8 space-y-6">
-          {error && (
-            <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-xs text-red-500 font-bold bg-red-50 p-3 rounded-lg border border-red-100 flex items-center gap-2">
-              <ShieldAlert size={14} /> {error}
-            </motion.p>
-          )}
+        <div className="p-8 space-y-6">
+          <form onSubmit={handleManualLogin} className="space-y-6">
+            {error && (
+              <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-xs text-red-500 font-bold bg-red-50 p-3 rounded-lg border border-red-100 flex items-center gap-2">
+                <ShieldAlert size={14} /> {error}
+              </motion.p>
+            )}
 
-          <div className="space-y-2">
-            <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Username</label>
-            <input 
-              type="text"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all font-bold"
-              placeholder="Masukkan username"
-            />
-          </div>
-
-          <div className="space-y-2">
-            <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Password</label>
-            <div className="relative">
+            <div className="space-y-2">
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Username</label>
               <input 
-                type={showPassword ? "text" : "password"}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 pr-12 text-sm outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all font-bold"
-                placeholder="Masukkan password"
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 text-sm outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all font-bold"
+                placeholder="Masukkan username"
               />
-              <button
-                type="button"
-                onClick={() => setShowPassword(!showPassword)}
-                className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 transition-colors"
-              >
-                {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
-              </button>
             </div>
+
+            <div className="space-y-2">
+              <label className="text-[10px] font-black uppercase tracking-widest text-slate-400">Password</label>
+              <div className="relative">
+                <input 
+                  type={showPassword ? "text" : "password"}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl p-4 pr-12 text-sm outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all font-bold"
+                  placeholder="Masukkan password"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword(!showPassword)}
+                  className="absolute right-4 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 transition-colors"
+                >
+                  {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </div>
+            </div>
+
+            <button 
+              type="submit"
+              disabled={isLoggingIn}
+              className="w-full bg-blue-600 text-white font-black uppercase tracking-widest py-4 rounded-xl shadow-lg shadow-blue-600/30 hover:bg-blue-700 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:translate-y-0 transition-all text-sm flex items-center justify-center gap-2"
+            >
+              {isLoggingIn ? (
+                <>
+                  <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
+                  Memproses...
+                </>
+              ) : "Masuk dengan Akun Sistem"}
+            </button>
+          </form>
+
+          <div className="relative my-6 text-center">
+            <div className="absolute inset-0 flex items-center">
+              <div className="w-full border-t border-slate-100"></div>
+            </div>
+            <span className="relative bg-white px-4 text-[10px] text-slate-400 font-extrabold uppercase tracking-widest leading-relaxed">Atau</span>
           </div>
 
           <button 
-            type="submit"
+            type="button"
+            onClick={handleGoogleLogin}
             disabled={isLoggingIn}
-            className="w-full bg-blue-600 text-white font-black uppercase tracking-widest py-4 rounded-xl shadow-lg shadow-blue-600/30 hover:bg-blue-700 hover:-translate-y-0.5 active:translate-y-0 disabled:opacity-50 disabled:translate-y-0 transition-all text-sm flex items-center justify-center gap-2"
+            className="w-full bg-white text-slate-700 border border-slate-200 font-extrabold py-4 rounded-xl shadow-sm hover:bg-slate-50 transition-all text-sm flex items-center justify-center gap-2 active:translate-y-0.5 disabled:opacity-50 disabled:translate-y-0"
           >
-            {isLoggingIn ? (
-              <>
-                <div className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
-                Memproses...
-              </>
-            ) : "Masuk dengan Akun Sistem"}
+            <svg className="w-4 h-4 mr-1 shrink-0" viewBox="0 0 24 24">
+              <path fill="#EA4335" d="M12 5.04c1.5 0 2.85.51 3.91 1.51l2.92-2.92C17.07 1.95 14.73 1 12 1 7.35 1 3.4 3.65 1.57 7.5l3.5 2.71C5.9 7.37 8.71 5.04 12 5.04z" />
+              <path fill="#4285F4" d="M23.49 12.27c0-.81-.07-1.59-.2-2.35H12v4.45h6.45c-.28 1.47-1.11 2.72-2.36 3.56l3.52 2.73c2.06-1.9 3.88-4.7 3.88-8.39z" />
+              <path fill="#FBBC05" d="M5.07 10.21c-.24-.71-.38-1.47-.38-2.26s.14-1.55.38-2.26L1.57 6.98C.94 8.24.58 9.68.58 11.2c0 1.52.36 2.96.99 4.22l3.5-2.73 3.5-2.71c-.24-.71-.38-1.47-.38-2.26z" />
+              <path fill="#34A853" d="M12 23c3.24 0 5.97-1.07 7.96-2.91l-3.52-2.73c-1.23.82-2.8 1.32-4.44 1.32-3.29 0-6.1-2.33-6.93-5.46L1.57 15.93C3.4 19.78 7.35 23 12 23z" />
+            </svg>
+            Masuk dengan Google
           </button>
-        </form>
+        </div>
         
         <div className="p-6 bg-slate-50 border-t border-slate-100 text-center">
           <p className="text-[10px] text-slate-400 font-bold uppercase tracking-widest leading-relaxed">
@@ -7762,7 +7812,12 @@ function FinalDocumentView({ user, isAdmin, isOperator, riskType }: { user: any,
         }
       }
     } catch (err) {
-      console.error('FinalDocs super/user error:', err);
+      const isOffline = err instanceof Error && (err.message.includes('offline') || err.message.includes('Internet') || err.message.includes('failed-precondition'));
+      if (isOffline) {
+        console.warn('FinalDocs super/user info (offline cached fallback active):', err);
+      } else {
+        console.error('FinalDocs super/user error:', err);
+      }
     } finally {
       setLoading(false);
     }
