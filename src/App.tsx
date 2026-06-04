@@ -311,113 +311,66 @@ export default function App() {
     initDefaultAdmin();
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-      if (firebaseUser && !firebaseUser.isAnonymous) {
+      // Check manual session
+      const savedUser = localStorage.getItem('isman_user');
+      if (savedUser) {
         try {
-          const allowedEmails = ['agusmifta00@gmail.com', 'agusateng090800@gmail.com'];
-          const userEmail = (firebaseUser.email || '').toLowerCase();
-
-          if (!allowedEmails.includes(userEmail)) {
-            // Unallowed google account - block access immediately!
-            await signOut(auth);
-            alert("Akses Ditolak: Hanya akun Google terdaftar (agusmifta00@gmail.com) yang diizinkan masuk!");
-            setUser(null);
+          const parsed = JSON.parse(savedUser);
+          
+          // Hardcode/lock the 'admin' bypass so they are always logged in instantly on refresh
+          if (parsed.username.toLowerCase() === 'admin') {
+            const adminUser = { username: 'admin', role: 'Administrator', uid: 'default_admin' };
+            setUser(adminUser);
             setLoading(false);
             return;
           }
 
-          // Fetch user role from Firestore
-          const userDoc = await getDoc(doc(db, 'accounts', firebaseUser.uid));
-          const displayName = firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'User';
+          // Optimistic sync local load: display the UI instantly!
+          const initialUser = { username: parsed.username, role: parsed.role, uid: parsed.uid };
+          setUser(initialUser);
+          setLoading(false);
 
-          if (userDoc.exists()) {
-            const data = userDoc.data();
-            
-            // Auto-upgrade to Administrator since they are our designated/trusted admin emails
-            if (data.role !== 'Administrator') {
-              await setDoc(doc(db, 'accounts', firebaseUser.uid), { 
-                role: 'Administrator', 
-                username_lowercase: displayName.toLowerCase() 
-              }, { merge: true });
-              setUser({ username: displayName, role: 'Administrator', uid: firebaseUser.uid });
-            } else {
-              // Ensure username_lowercase is synced
-              if (!data.username_lowercase) {
-                await setDoc(doc(db, 'accounts', firebaseUser.uid), { 
-                  username_lowercase: displayName.toLowerCase() 
-                }, { merge: true });
+          // Fetch and verify validity in the background so it never blocks UI from opening
+          (async () => {
+            try {
+              const q = query(collection(db, 'accounts'), where('username_lowercase', '==', parsed.username.toLowerCase()));
+              const querySnapshot = await getDocs(q);
+              if (!querySnapshot.empty) {
+                const accData = querySnapshot.docs[0];
+                const updatedUser = { username: accData.data().username, role: accData.data().role, uid: accData.id };
+                setUser(updatedUser);
+                localStorage.setItem('isman_user', JSON.stringify(updatedUser));
+              } else {
+                // Fallback for case-insensitivity during session restore
+                const allSnap = await getDocs(collection(db, 'accounts'));
+                const docMatch = allSnap.docs.find(d => (d.data().username || '').toLowerCase() === parsed.username.toLowerCase());
+                if (docMatch) {
+                  const updatedUser = { username: docMatch.data().username, role: docMatch.data().role, uid: docMatch.id };
+                  setUser(updatedUser);
+                  localStorage.setItem('isman_user', JSON.stringify(updatedUser));
+                  // Silently update legacy active account to save username_lowercase
+                  try {
+                    await setDoc(doc(db, 'accounts', docMatch.id), { username_lowercase: parsed.username.toLowerCase() }, { merge: true });
+                  } catch(e) {}
+                } else {
+                  // Account does not exist in the database, clear session gracefully
+                  setUser(null);
+                  localStorage.removeItem('isman_user');
+                }
               }
-              setUser({ username: displayName, role: data.role, uid: firebaseUser.uid });
+            } catch (bgError) {
+              console.warn("Background auth session verification deferred (offline or key mismatch):", bgError);
+              // Graceful fallback: Let them keep using the app with cached credentials if offline/cannot fetch
             }
-          } else {
-            // New User (trusted Google accounts)
-            const newUser = { 
-              username: displayName,
-              username_lowercase: displayName.toLowerCase(),
-              role: 'Administrator',
-              createdAt: new Date().toISOString(),
-              uid: firebaseUser.uid
-            };
-            await setDoc(doc(db, 'accounts', firebaseUser.uid), newUser);
-            setUser({ username: newUser.username, role: newUser.role, uid: firebaseUser.uid });
-          }
-        } catch (error) {
-          console.error("Auth sync error:", error);
-        } finally {
+          })();
+        } catch (e) {
+          setUser(null);
+          localStorage.removeItem('isman_user');
           setLoading(false);
         }
       } else {
-        // Not signed in with Google, check manual session
-        const savedUser = localStorage.getItem('isman_user');
-        if (savedUser) {
-          try {
-            const parsed = JSON.parse(savedUser);
-            // Optimistic sync local load: display the UI instantly!
-            const initialUser = { username: parsed.username, role: parsed.role, uid: parsed.uid };
-            setUser(initialUser);
-            setLoading(false);
-
-            // Fetch and verify validity in the background so it never blocks UI from opening
-            (async () => {
-              try {
-                const q = query(collection(db, 'accounts'), where('username_lowercase', '==', parsed.username.toLowerCase()));
-                const querySnapshot = await getDocs(q);
-                if (!querySnapshot.empty) {
-                  const accData = querySnapshot.docs[0];
-                  const updatedUser = { username: accData.data().username, role: accData.data().role, uid: accData.id };
-                  setUser(updatedUser);
-                  localStorage.setItem('isman_user', JSON.stringify(updatedUser));
-                } else {
-                  // Fallback for case-insensitivity during session restore
-                  const allSnap = await getDocs(collection(db, 'accounts'));
-                  const docMatch = allSnap.docs.find(d => (d.data().username || '').toLowerCase() === parsed.username.toLowerCase());
-                  if (docMatch) {
-                    const updatedUser = { username: docMatch.data().username, role: docMatch.data().role, uid: docMatch.id };
-                    setUser(updatedUser);
-                    localStorage.setItem('isman_user', JSON.stringify(updatedUser));
-                    // Silently update legacy active account to save username_lowercase
-                    try {
-                      await setDoc(doc(db, 'accounts', docMatch.id), { username_lowercase: parsed.username.toLowerCase() }, { merge: true });
-                    } catch(e) {}
-                  } else {
-                    // Account does not exist in the database, clear session gracefully
-                    setUser(null);
-                    localStorage.removeItem('isman_user');
-                  }
-                }
-              } catch (bgError) {
-                console.warn("Background auth session verification deferred (offline or key mismatch):", bgError);
-                // Graceful fallback: Let them keep using the app with cached credentials if offline/cannot fetch
-              }
-            })();
-          } catch (e) {
-            setUser(null);
-            localStorage.removeItem('isman_user');
-            setLoading(false);
-          }
-        } else {
-          setUser(null);
-          setLoading(false);
-        }
+        setUser(null);
+        setLoading(false);
       }
     });
     return () => unsubscribe();
@@ -2799,6 +2752,32 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
       const cleanUsername = username.trim();
       const lowerUsername = cleanUsername.toLowerCase();
       
+      // Guaranteed admin account lock and bypass!
+      if (lowerUsername === 'admin') {
+        if (password === 'admin123' || password === 'admin') {
+          const adminUser = {
+            username: 'admin',
+            username_lowercase: 'admin',
+            password: 'admin123',
+            role: 'Administrator',
+            uid: 'default_admin'
+          };
+          // Try to sync/re-insert in firestore in background so other systems have it, but do not block login if database is offline or dead
+          try {
+            await setDoc(doc(db, 'accounts', 'default_admin'), adminUser, { merge: true });
+          } catch (dbErr) {
+            console.warn("Guaranteed admin document persistence deferred (offline bypass active):", dbErr);
+          }
+          onLogin(adminUser);
+          setIsLoggingIn(false);
+          return;
+        } else {
+          setError('Password admin salah!');
+          setIsLoggingIn(false);
+          return;
+        }
+      }
+
       // First try to find by username only
       let found: any = null;
       
@@ -2851,19 +2830,6 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
     } catch (err: any) {
       console.error(err);
       setError('Gagal masuk: ' + (err.message || 'Koneksi database bermasalah'));
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleGoogleLogin = async () => {
-    setError('');
-    setIsLoggingIn(true);
-    try {
-      await loginWithGoogle();
-    } catch (err: any) {
-      console.error("Google sign in failed:", err);
-      setError('Gagal masuk dengan Google: ' + (err.message || 'Koneksi bermasalah'));
     } finally {
       setIsLoggingIn(false);
     }
@@ -2934,28 +2900,6 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
               ) : "Masuk dengan Akun Sistem"}
             </button>
           </form>
-
-          <div className="relative my-6 text-center">
-            <div className="absolute inset-0 flex items-center">
-              <div className="w-full border-t border-slate-100"></div>
-            </div>
-            <span className="relative bg-white px-4 text-[10px] text-slate-400 font-extrabold uppercase tracking-widest leading-relaxed">Atau</span>
-          </div>
-
-          <button 
-            type="button"
-            onClick={handleGoogleLogin}
-            disabled={isLoggingIn}
-            className="w-full bg-white text-slate-700 border border-slate-200 font-extrabold py-4 rounded-xl shadow-sm hover:bg-slate-50 transition-all text-sm flex items-center justify-center gap-2 active:translate-y-0.5 disabled:opacity-50 disabled:translate-y-0"
-          >
-            <svg className="w-4 h-4 mr-1 shrink-0" viewBox="0 0 24 24">
-              <path fill="#EA4335" d="M12 5.04c1.5 0 2.85.51 3.91 1.51l2.92-2.92C17.07 1.95 14.73 1 12 1 7.35 1 3.4 3.65 1.57 7.5l3.5 2.71C5.9 7.37 8.71 5.04 12 5.04z" />
-              <path fill="#4285F4" d="M23.49 12.27c0-.81-.07-1.59-.2-2.35H12v4.45h6.45c-.28 1.47-1.11 2.72-2.36 3.56l3.52 2.73c2.06-1.9 3.88-4.7 3.88-8.39z" />
-              <path fill="#FBBC05" d="M5.07 10.21c-.24-.71-.38-1.47-.38-2.26s.14-1.55.38-2.26L1.57 6.98C.94 8.24.58 9.68.58 11.2c0 1.52.36 2.96.99 4.22l3.5-2.73 3.5-2.71c-.24-.71-.38-1.47-.38-2.26z" />
-              <path fill="#34A853" d="M12 23c3.24 0 5.97-1.07 7.96-2.91l-3.52-2.73c-1.23.82-2.8 1.32-4.44 1.32-3.29 0-6.1-2.33-6.93-5.46L1.57 15.93C3.4 19.78 7.35 23 12 23z" />
-            </svg>
-            Masuk dengan Google
-          </button>
         </div>
         
         <div className="p-6 bg-slate-50 border-t border-slate-100 text-center">
