@@ -213,6 +213,7 @@ import { initializeApp } from 'firebase/app';
 import { getAuth, onAuthStateChanged, signOut, signInAnonymously } from 'firebase/auth';
 import { getFirestore, collection, query, where, doc, getDoc, setDoc, getDocs, deleteDoc, updateDoc, getDocFromServer, writeBatch, onSnapshot } from 'firebase/firestore';
 import { db, auth, loginWithGoogle } from './lib/firebase';
+import firebaseConfig from '../firebase-applet-config.json';
 
 export default function App() {
   const [user, setUser] = useState<{username: string; role: string; uid: string} | null>(() => {
@@ -1458,9 +1459,12 @@ export default function App() {
   const handleLogin = async (userData?: any) => {
     if (userData) {
       try {
-        await signInAnonymously(auth);
+        await Promise.race([
+          signInAnonymously(auth),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), 1000))
+        ]);
       } catch (err) {
-        console.warn("Silent anonymous sign in failed:", err);
+        console.warn("Silent anonymous sign in failed or timed out:", err);
       }
 
       // Normalize role casing to match UI expectations
@@ -2743,11 +2747,30 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
   const [error, setError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
+  const isPlaceholderConfig = !firebaseConfig.projectId || firebaseConfig.projectId.startsWith('remixed');
+
   const handleManualLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setIsLoggingIn(true);
     
+    // Timeout handler to prevent infinite spinning when Firebase is unconfigured or blocked by network policies
+    const withTimeout = async <T,>(promise: Promise<T>, ms: number = 4000): Promise<T> => {
+      let id: any;
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        id = setTimeout(() => {
+          reject(new Error("Timeout koneksi database. Silakan pastikan Anda telah menyelesaikan setup Firebase di AI Studio (klik ikon roda gigi / tab Firebase di panel kanan)."));
+        }, ms);
+      });
+      return Promise.race([
+        promise.then((res) => {
+          clearTimeout(id);
+          return res;
+        }),
+        timeoutPromise
+      ]);
+    };
+
     try {
       const cleanUsername = username.trim();
       const lowerUsername = cleanUsername.toLowerCase();
@@ -2763,11 +2786,9 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
             uid: 'default_admin'
           };
           // Try to sync/re-insert in firestore in background so other systems have it, but do not block login if database is offline or dead
-          try {
-            await setDoc(doc(db, 'accounts', 'default_admin'), adminUser, { merge: true });
-          } catch (dbErr) {
+          setDoc(doc(db, 'accounts', 'default_admin'), adminUser, { merge: true }).catch(dbErr => {
             console.warn("Guaranteed admin document persistence deferred (offline bypass active):", dbErr);
-          }
+          });
           onLogin(adminUser);
           setIsLoggingIn(false);
           return;
@@ -2778,6 +2799,10 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
         }
       }
 
+      if (isPlaceholderConfig) {
+        throw new Error("Koneksi Firebase belum dikonfigurasi (masih menggunakan nilai remix placeholder). Harap klik tombol 'Set up Firebase' di menu AI Studio sebelah kanan terlebih dahulu untuk mengaktifkan database.");
+      }
+
       // First try to find by username only
       let found: any = null;
       
@@ -2786,7 +2811,7 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
         collection(db, 'accounts'), 
         where('username_lowercase', '==', lowerUsername)
       );
-      const querySnapshotLower = await getDocs(qLower);
+      const querySnapshotLower = await withTimeout(getDocs(qLower), 4000);
       
       if (!querySnapshotLower.empty) {
         const docData = querySnapshotLower.docs[0];
@@ -2797,14 +2822,14 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
           collection(db, 'accounts'), 
           where('username', '==', cleanUsername)
         );
-        const querySnapshotExact = await getDocs(qExact);
+        const querySnapshotExact = await withTimeout(getDocs(qExact), 4000);
         
         if (!querySnapshotExact.empty) {
           const docData = querySnapshotExact.docs[0];
           found = { ...docData.data(), uid: docData.id };
         } else {
           // 3. Last resort: scan all accounts (robust fallback for older legacy accounts)
-          const allSnap = await getDocs(collection(db, 'accounts'));
+          const allSnap = await withTimeout(getDocs(collection(db, 'accounts')), 4000);
           const docMatch = allSnap.docs.find(d => (d.data().username || '').toLowerCase() === lowerUsername);
           if (docMatch) {
             found = { ...docMatch.data(), uid: docMatch.id };
@@ -2849,6 +2874,20 @@ function LoginPage({ onLogin, accounts }: { onLogin: (userData: any) => void, ac
         </div>
         
         <div className="p-8 space-y-6">
+          {isPlaceholderConfig && (
+            <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 text-xs font-semibold leading-relaxed space-y-1">
+              <p className="font-bold flex items-center gap-1.5 text-[13px] text-amber-900">
+                ⚠️ Konfigurasi Firebase Belum Siap
+              </p>
+              <p className="text-[11px] font-medium">
+                Aplikasi ini didev sebagai remix template. Agar database Firestore/Auth berfungsi, silakan klik tombol <strong className="bg-amber-200/50 px-1 py-0.5 rounded text-amber-950 font-bold">Set up Firebase</strong> di panel kanan AI Studio lalu setujui persyaratannya.
+              </p>
+              <p className="text-[10px] font-bold text-amber-600 italic">
+                *TIPS: Untuk sekadar uji coba login lokal, Anda dapat masuk instan menggunakan username <span className="bg-amber-100 px-1 py-0.5 rounded font-mono">admin</span> & password <span className="bg-amber-100 px-1 py-0.5 rounded font-mono">admin123</span> yang melewati bypass database.
+              </p>
+            </div>
+          )}
+
           <form onSubmit={handleManualLogin} className="space-y-6">
             {error && (
               <motion.p initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-xs text-red-500 font-bold bg-red-50 p-3 rounded-lg border border-red-100 flex items-center gap-2">
